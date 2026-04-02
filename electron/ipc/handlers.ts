@@ -1,24 +1,19 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import {
-	app,
-	BrowserWindow,
-	desktopCapturer,
-	dialog,
-	ipcMain,
-	screen,
-	shell,
-	systemPreferences,
-} from "electron";
-import {
-	normalizeProjectMedia,
-	normalizeRecordingSession,
-	type RecordingSession,
-	type StoreRecordedSessionInput,
-} from "../../src/lib/recordingSession";
-import { mainT } from "../i18n";
+import { app, BrowserWindow, desktopCapturer, dialog, ipcMain, screen, shell } from "electron";
+import type { DesktopCapturerSource } from "electron";
+import type {
+	CursorRecordingData,
+	CursorRecordingSample,
+	NativeCursorAsset,
+	ProjectFileResult,
+	ProjectPathResult,
+} from "../../src/native/contracts";
 import { RECORDINGS_DIR } from "../main";
+import { createCursorRecordingSession } from "../native-bridge/cursor/recording/factory";
+import type { CursorRecordingSession } from "../native-bridge/cursor/recording/session";
+import { registerNativeBridgeHandlers } from "./nativeBridge";
 
 const PROJECT_FILE_EXTENSION = "openscreen";
 const SHORTCUTS_FILE = path.join(app.getPath("userData"), "shortcuts.json");
@@ -26,12 +21,24 @@ const RECORDING_SESSION_SUFFIX = ".session.json";
 
 type SelectedSource = {
 	name: string;
+	id?: string;
+	display_id?: string;
 	[key: string]: unknown;
 };
 
 let selectedSource: SelectedSource | null = null;
+let selectedDesktopSource: DesktopCapturerSource | null = null;
+let lastEnumeratedSources = new Map<string, DesktopCapturerSource>();
 let currentProjectPath: string | null = null;
-let currentRecordingSession: RecordingSession | null = null;
+
+/**
+ * Returns the cached DesktopCapturerSource set when the user picked a source.
+ * Used by setDisplayMediaRequestHandler in main.ts for cursor-free capture.
+ */
+export function getSelectedDesktopSource(): DesktopCapturerSource | null {
+	return selectedDesktopSource;
+}
+let currentVideoPath: string | null = null;
 
 function normalizePath(filePath: string) {
 	return path.resolve(filePath);
@@ -65,150 +72,162 @@ function isTrustedProjectPath(filePath?: string | null) {
 	return normalizePath(filePath) === normalizePath(currentProjectPath);
 }
 
-function setCurrentRecordingSessionState(session: RecordingSession | null) {
-	currentRecordingSession = session;
-}
+const CURSOR_TELEMETRY_VERSION = 2;
+const CURSOR_SAMPLE_INTERVAL_MS = 33;
+const MAX_CURSOR_SAMPLES = 60 * 60 * 30; // 1 hour @ 30Hz
 
-function getSessionManifestPathForVideo(videoPath: string) {
-	const parsed = path.parse(videoPath);
-	const baseName = parsed.name.endsWith("-webcam")
-		? parsed.name.slice(0, -"-webcam".length)
-		: parsed.name;
-	return path.join(parsed.dir, `${baseName}${RECORDING_SESSION_SUFFIX}`);
-}
+let cursorRecordingSession: CursorRecordingSession | null = null;
+let pendingCursorRecordingData: CursorRecordingData | null = null;
 
-async function loadRecordedSessionForVideoPath(
-	videoPath: string,
-): Promise<RecordingSession | null> {
-	const normalizedVideoPath = normalizeVideoSourcePath(videoPath);
-	if (!normalizedVideoPath) {
+function normalizeCursorSample(sample: unknown): CursorRecordingSample | null {
+	if (!sample || typeof sample !== "object") {
 		return null;
 	}
 
-	try {
-		const manifestPath = getSessionManifestPathForVideo(normalizedVideoPath);
-		const content = await fs.readFile(manifestPath, "utf-8");
-		const session = normalizeRecordingSession(JSON.parse(content));
-		if (!session) {
-			return null;
-		}
-
-		const normalizedSession: RecordingSession = {
-			...session,
-			screenVideoPath: normalizeVideoSourcePath(session.screenVideoPath) ?? session.screenVideoPath,
-			...(session.webcamVideoPath
-				? {
-						webcamVideoPath:
-							normalizeVideoSourcePath(session.webcamVideoPath) ?? session.webcamVideoPath,
-					}
-				: {}),
-		};
-
-		const targetPath = normalizePath(normalizedVideoPath);
-		const screenMatches = normalizePath(normalizedSession.screenVideoPath) === targetPath;
-		const webcamMatches = normalizedSession.webcamVideoPath
-			? normalizePath(normalizedSession.webcamVideoPath) === targetPath
-			: false;
-
-		return screenMatches || webcamMatches ? normalizedSession : null;
-	} catch {
-		return null;
-	}
-}
-
-async function storeRecordedSessionFiles(payload: StoreRecordedSessionInput) {
-	const createdAt =
-		typeof payload.createdAt === "number" && Number.isFinite(payload.createdAt)
-			? payload.createdAt
-			: Date.now();
-	const screenVideoPath = path.join(RECORDINGS_DIR, payload.screen.fileName);
-	await fs.writeFile(screenVideoPath, Buffer.from(payload.screen.videoData));
-
-	let webcamVideoPath: string | undefined;
-	if (payload.webcam) {
-		webcamVideoPath = path.join(RECORDINGS_DIR, payload.webcam.fileName);
-		await fs.writeFile(webcamVideoPath, Buffer.from(payload.webcam.videoData));
-	}
-
-	const session: RecordingSession = webcamVideoPath
-		? { screenVideoPath, webcamVideoPath, createdAt }
-		: { screenVideoPath, createdAt };
-	setCurrentRecordingSessionState(session);
-	currentProjectPath = null;
-
-	const telemetryPath = `${screenVideoPath}.cursor.json`;
-	if (pendingCursorSamples.length > 0) {
-		await fs.writeFile(
-			telemetryPath,
-			JSON.stringify({ version: CURSOR_TELEMETRY_VERSION, samples: pendingCursorSamples }, null, 2),
-			"utf-8",
-		);
-	}
-	pendingCursorSamples = [];
-
-	const sessionManifestPath = path.join(
-		RECORDINGS_DIR,
-		`${path.parse(payload.screen.fileName).name}${RECORDING_SESSION_SUFFIX}`,
-	);
-	await fs.writeFile(sessionManifestPath, JSON.stringify(session, null, 2), "utf-8");
-
+	const point = sample as Partial<CursorRecordingSample>;
 	return {
-		success: true,
-		path: screenVideoPath,
-		session,
-		message: "Recording session stored successfully",
+		timeMs:
+			typeof point.timeMs === "number" && Number.isFinite(point.timeMs)
+				? Math.max(0, point.timeMs)
+				: 0,
+		cx: typeof point.cx === "number" && Number.isFinite(point.cx) ? point.cx : 0.5,
+		cy: typeof point.cy === "number" && Number.isFinite(point.cy) ? point.cy : 0.5,
+		assetId: typeof point.assetId === "string" ? point.assetId : null,
+		visible: typeof point.visible === "boolean" ? point.visible : true,
 	};
 }
 
-const CURSOR_TELEMETRY_VERSION = 1;
-const CURSOR_SAMPLE_INTERVAL_MS = 100;
-const MAX_CURSOR_SAMPLES = 60 * 60 * 10; // 1 hour @ 10Hz
+function normalizeCursorAsset(asset: unknown): NativeCursorAsset | null {
+	if (!asset || typeof asset !== "object") {
+		return null;
+	}
 
-interface CursorTelemetryPoint {
-	timeMs: number;
-	cx: number;
-	cy: number;
+	const candidate = asset as Partial<NativeCursorAsset>;
+	if (typeof candidate.id !== "string" || typeof candidate.imageDataUrl !== "string") {
+		return null;
+	}
+
+	return {
+		id: candidate.id,
+		platform:
+			candidate.platform === "win32" ? "win32" : process.platform === "darwin" ? "darwin" : "linux",
+		imageDataUrl: candidate.imageDataUrl,
+		width:
+			typeof candidate.width === "number" && Number.isFinite(candidate.width)
+				? Math.max(1, Math.round(candidate.width))
+				: 1,
+		height:
+			typeof candidate.height === "number" && Number.isFinite(candidate.height)
+				? Math.max(1, Math.round(candidate.height))
+				: 1,
+		hotspotX:
+			typeof candidate.hotspotX === "number" && Number.isFinite(candidate.hotspotX)
+				? Math.max(0, Math.round(candidate.hotspotX))
+				: 0,
+		hotspotY:
+			typeof candidate.hotspotY === "number" && Number.isFinite(candidate.hotspotY)
+				? Math.max(0, Math.round(candidate.hotspotY))
+				: 0,
+		scaleFactor:
+			typeof candidate.scaleFactor === "number" && Number.isFinite(candidate.scaleFactor)
+				? Math.max(0.1, candidate.scaleFactor)
+				: undefined,
+	};
 }
 
-let cursorCaptureInterval: NodeJS.Timeout | null = null;
-let cursorCaptureStartTimeMs = 0;
-let activeCursorSamples: CursorTelemetryPoint[] = [];
-let pendingCursorSamples: CursorTelemetryPoint[] = [];
+async function readCursorRecordingFile(targetVideoPath: string): Promise<CursorRecordingData> {
+	const telemetryPath = `${targetVideoPath}.cursor.json`;
+	try {
+		const content = await fs.readFile(telemetryPath, "utf-8");
+		const parsed = JSON.parse(content);
+		const rawSamples = Array.isArray(parsed)
+			? parsed
+			: Array.isArray(parsed?.samples)
+				? parsed.samples
+				: [];
+		const rawAssets = Array.isArray(parsed?.assets) ? parsed.assets : [];
 
-function clamp(value: number, min: number, max: number) {
-	return Math.min(max, Math.max(min, value));
-}
+		const samples = rawSamples
+			.map((sample: unknown) => normalizeCursorSample(sample))
+			.filter((sample: CursorRecordingSample | null): sample is CursorRecordingSample =>
+				Boolean(sample),
+			)
+			.sort((a: CursorRecordingSample, b: CursorRecordingSample) => a.timeMs - b.timeMs);
 
-function stopCursorCapture() {
-	if (cursorCaptureInterval) {
-		clearInterval(cursorCaptureInterval);
-		cursorCaptureInterval = null;
+		const assets = rawAssets
+			.map((asset: unknown) => normalizeCursorAsset(asset))
+			.filter((asset: NativeCursorAsset | null): asset is NativeCursorAsset => Boolean(asset));
+
+		return {
+			version:
+				typeof parsed?.version === "number" && Number.isFinite(parsed.version) ? parsed.version : 1,
+			provider: parsed?.provider === "native" ? "native" : "none",
+			samples,
+			assets,
+		};
+	} catch (error) {
+		const nodeError = error as NodeJS.ErrnoException;
+		if (nodeError.code === "ENOENT") {
+			return {
+				version: CURSOR_TELEMETRY_VERSION,
+				provider: "none",
+				samples: [],
+				assets: [],
+			};
+		}
+
+		console.error("Failed to load cursor telemetry:", error);
+		throw error;
 	}
 }
 
-function sampleCursorPoint() {
+async function readCursorTelemetryFile(targetVideoPath: string) {
+	try {
+		const recordingData = await readCursorRecordingFile(targetVideoPath);
+		return {
+			success: true,
+			samples: recordingData.samples.map((sample) => ({
+				timeMs: sample.timeMs,
+				cx: sample.cx,
+				cy: sample.cy,
+			})),
+		};
+	} catch (error) {
+		console.error("Failed to load cursor telemetry:", error);
+		return {
+			success: false,
+			message: "Failed to load cursor telemetry",
+			error: String(error),
+			samples: [],
+		};
+	}
+}
+
+function resolveAssetBasePath() {
+	try {
+		if (app.isPackaged) {
+			const assetPath = path.join(process.resourcesPath, "assets");
+			return pathToFileURL(`${assetPath}${path.sep}`).toString();
+		}
+		const assetPath = path.join(app.getAppPath(), "public", "assets");
+		return pathToFileURL(`${assetPath}${path.sep}`).toString();
+	} catch (err) {
+		console.error("Failed to resolve asset base path:", err);
+		return null;
+	}
+}
+
+function getSelectedSourceBounds() {
 	const cursor = screen.getCursorScreenPoint();
 	const sourceDisplayId = Number(selectedSource?.display_id);
 	const sourceDisplay = Number.isFinite(sourceDisplayId)
 		? (screen.getAllDisplays().find((display) => display.id === sourceDisplayId) ?? null)
 		: null;
-	const display = sourceDisplay ?? screen.getDisplayNearestPoint(cursor);
-	const bounds = display.bounds;
-	const width = Math.max(1, bounds.width);
-	const height = Math.max(1, bounds.height);
+	return (sourceDisplay ?? screen.getDisplayNearestPoint(cursor)).bounds;
+}
 
-	const cx = clamp((cursor.x - bounds.x) / width, 0, 1);
-	const cy = clamp((cursor.y - bounds.y) / height, 0, 1);
-
-	activeCursorSamples.push({
-		timeMs: Math.max(0, Date.now() - cursorCaptureStartTimeMs),
-		cx,
-		cy,
-	});
-
-	if (activeCursorSamples.length > MAX_CURSOR_SAMPLES) {
-		activeCursorSamples.shift();
-	}
+function getSelectedSourceId() {
+	return typeof selectedSource?.id === "string" ? selectedSource.id : null;
 }
 
 export function registerIpcHandlers(
@@ -220,6 +239,7 @@ export function registerIpcHandlers(
 ) {
 	ipcMain.handle("get-sources", async (_, opts) => {
 		const sources = await desktopCapturer.getSources(opts);
+		lastEnumeratedSources = new Map(sources.map((source) => [source.id, source]));
 		return sources.map((source) => ({
 			id: source.id,
 			name: source.name,
@@ -229,8 +249,26 @@ export function registerIpcHandlers(
 		}));
 	});
 
-	ipcMain.handle("select-source", (_, source: SelectedSource) => {
+	ipcMain.handle("select-source", async (_, source: SelectedSource) => {
 		selectedSource = source;
+		// Reuse the exact source object returned during enumeration to avoid
+		// Windows window-source id mismatches across separate getSources() calls.
+			selectedDesktopSource =
+				typeof source.id === "string" ? lastEnumeratedSources.get(source.id) ?? null : null;
+
+		if (!selectedDesktopSource && typeof source.id === "string") {
+			try {
+				const sources = await desktopCapturer.getSources({
+					types: ["screen", "window"],
+					thumbnailSize: { width: 0, height: 0 },
+					fetchWindowIcons: true,
+				});
+				lastEnumeratedSources = new Map(sources.map((candidate) => [candidate.id, candidate]));
+				selectedDesktopSource = lastEnumeratedSources.get(source.id) ?? null;
+			} catch {
+				selectedDesktopSource = null;
+			}
+		}
 		const sourceSelectorWin = getSourceSelectorWindow();
 		if (sourceSelectorWin) {
 			sourceSelectorWin.close();
@@ -293,7 +331,25 @@ export function registerIpcHandlers(
 
 	ipcMain.handle("store-recorded-session", async (_, payload: StoreRecordedSessionInput) => {
 		try {
-			return await storeRecordedSessionFiles(payload);
+			const videoPath = path.join(RECORDINGS_DIR, fileName);
+			await fs.writeFile(videoPath, Buffer.from(videoData));
+			currentProjectPath = null;
+
+			const telemetryPath = `${videoPath}.cursor.json`;
+			if (pendingCursorRecordingData && pendingCursorRecordingData.samples.length > 0) {
+				await fs.writeFile(
+					telemetryPath,
+					JSON.stringify(pendingCursorRecordingData, null, 2),
+					"utf-8",
+				);
+			}
+			pendingCursorRecordingData = null;
+
+			return {
+				success: true,
+				path: videoPath,
+				message: "Video stored successfully",
+			};
 		} catch (error) {
 			console.error("Failed to store recording session:", error);
 			return {
@@ -345,41 +401,39 @@ export function registerIpcHandlers(
 		}
 	});
 
-	ipcMain.handle("read-binary-file", async (_, inputPath: string) => {
-		try {
-			const normalizedPath = normalizeVideoSourcePath(inputPath);
-			if (!normalizedPath) {
-				return { success: false, message: "Invalid file path" };
+	ipcMain.handle("set-recording-state", async (_, recording: boolean) => {
+		if (recording) {
+			if (cursorRecordingSession) {
+				pendingCursorRecordingData = await cursorRecordingSession.stop();
+				cursorRecordingSession = null;
 			}
 
-			const data = await fs.readFile(normalizedPath);
-			return {
-				success: true,
-				data: data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength),
-				path: normalizedPath,
-			};
-		} catch (error) {
-			console.error("Failed to read binary file:", error);
-			return {
-				success: false,
-				message: "Failed to read binary file",
-				error: String(error),
-			};
-		}
-	});
+			pendingCursorRecordingData = null;
+			cursorRecordingSession = createCursorRecordingSession({
+				getDisplayBounds: getSelectedSourceBounds,
+				maxSamples: MAX_CURSOR_SAMPLES,
+				platform: process.platform,
+				sampleIntervalMs: CURSOR_SAMPLE_INTERVAL_MS,
+				sourceId: getSelectedSourceId(),
+			});
 
-	ipcMain.handle("set-recording-state", (_, recording: boolean) => {
-		if (recording) {
-			stopCursorCapture();
-			activeCursorSamples = [];
-			pendingCursorSamples = [];
-			cursorCaptureStartTimeMs = Date.now();
-			sampleCursorPoint();
-			cursorCaptureInterval = setInterval(sampleCursorPoint, CURSOR_SAMPLE_INTERVAL_MS);
+			try {
+				await cursorRecordingSession.start();
+			} catch (error) {
+				console.error("Failed to start cursor recording session:", error);
+				cursorRecordingSession = null;
+			}
 		} else {
-			stopCursorCapture();
-			pendingCursorSamples = [...activeCursorSamples];
-			activeCursorSamples = [];
+			if (cursorRecordingSession) {
+				try {
+					pendingCursorRecordingData = await cursorRecordingSession.stop();
+				} catch (error) {
+					console.error("Failed to stop cursor recording session:", error);
+					pendingCursorRecordingData = null;
+				} finally {
+					cursorRecordingSession = null;
+				}
+			}
 		}
 
 		const source = selectedSource || { name: "Screen" };
@@ -396,51 +450,7 @@ export function registerIpcHandlers(
 			return { success: true, samples: [] };
 		}
 
-		const telemetryPath = `${targetVideoPath}.cursor.json`;
-		try {
-			const content = await fs.readFile(telemetryPath, "utf-8");
-			const parsed = JSON.parse(content);
-			const rawSamples = Array.isArray(parsed)
-				? parsed
-				: Array.isArray(parsed?.samples)
-					? parsed.samples
-					: [];
-
-			const samples: CursorTelemetryPoint[] = rawSamples
-				.filter((sample: unknown) => Boolean(sample && typeof sample === "object"))
-				.map((sample: unknown) => {
-					const point = sample as Partial<CursorTelemetryPoint>;
-					return {
-						timeMs:
-							typeof point.timeMs === "number" && Number.isFinite(point.timeMs)
-								? Math.max(0, point.timeMs)
-								: 0,
-						cx:
-							typeof point.cx === "number" && Number.isFinite(point.cx)
-								? clamp(point.cx, 0, 1)
-								: 0.5,
-						cy:
-							typeof point.cy === "number" && Number.isFinite(point.cy)
-								? clamp(point.cy, 0, 1)
-								: 0.5,
-					};
-				})
-				.sort((a: CursorTelemetryPoint, b: CursorTelemetryPoint) => a.timeMs - b.timeMs);
-
-			return { success: true, samples };
-		} catch (error) {
-			const nodeError = error as NodeJS.ErrnoException;
-			if (nodeError.code === "ENOENT") {
-				return { success: true, samples: [] };
-			}
-			console.error("Failed to load cursor telemetry:", error);
-			return {
-				success: false,
-				message: "Failed to load cursor telemetry",
-				error: String(error),
-				samples: [],
-			};
-		}
+		return readCursorTelemetryFile(targetVideoPath);
 	});
 
 	ipcMain.handle("open-external-url", async (_, url: string) => {
@@ -455,17 +465,7 @@ export function registerIpcHandlers(
 
 	// Return base path for assets so renderer can resolve file:// paths in production
 	ipcMain.handle("get-asset-base-path", () => {
-		try {
-			if (app.isPackaged) {
-				const assetPath = path.join(process.resourcesPath, "assets");
-				return pathToFileURL(`${assetPath}${path.sep}`).toString();
-			}
-			const assetPath = path.join(app.getAppPath(), "public", "assets");
-			return pathToFileURL(`${assetPath}${path.sep}`).toString();
-		} catch (err) {
-			console.error("Failed to resolve asset base path:", err);
-			return null;
-		}
+		return resolveAssetBasePath();
 	});
 
 	ipcMain.handle("save-exported-video", async (_, videoData: ArrayBuffer, fileName: string) => {
@@ -571,71 +571,80 @@ export function registerIpcHandlers(
 	ipcMain.handle(
 		"save-project-file",
 		async (_, projectData: unknown, suggestedName?: string, existingProjectPath?: string) => {
-			try {
-				const trustedExistingProjectPath = isTrustedProjectPath(existingProjectPath)
-					? existingProjectPath
-					: null;
-
-				if (trustedExistingProjectPath) {
-					await fs.writeFile(
-						trustedExistingProjectPath,
-						JSON.stringify(projectData, null, 2),
-						"utf-8",
-					);
-					currentProjectPath = trustedExistingProjectPath;
-					return {
-						success: true,
-						path: trustedExistingProjectPath,
-						message: "Project saved successfully",
-					};
-				}
-
-				const safeName = (suggestedName || `project-${Date.now()}`).replace(/[^a-zA-Z0-9-_]/g, "_");
-				const defaultName = safeName.endsWith(`.${PROJECT_FILE_EXTENSION}`)
-					? safeName
-					: `${safeName}.${PROJECT_FILE_EXTENSION}`;
-
-				const result = await dialog.showSaveDialog({
-					title: mainT("dialogs", "fileDialogs.saveProject"),
-					defaultPath: path.join(RECORDINGS_DIR, defaultName),
-					filters: [
-						{
-							name: mainT("dialogs", "fileDialogs.openscreenProject"),
-							extensions: [PROJECT_FILE_EXTENSION],
-						},
-						{ name: "JSON", extensions: ["json"] },
-					],
-					properties: ["createDirectory", "showOverwriteConfirmation"],
-				});
-
-				if (result.canceled || !result.filePath) {
-					return {
-						success: false,
-						canceled: true,
-						message: "Save project canceled",
-					};
-				}
-
-				await fs.writeFile(result.filePath, JSON.stringify(projectData, null, 2), "utf-8");
-				currentProjectPath = result.filePath;
-
-				return {
-					success: true,
-					path: result.filePath,
-					message: "Project saved successfully",
-				};
-			} catch (error) {
-				console.error("Failed to save project file:", error);
-				return {
-					success: false,
-					message: "Failed to save project file",
-					error: String(error),
-				};
-			}
+			return saveProjectFile(projectData, suggestedName, existingProjectPath);
 		},
 	);
 
+	async function saveProjectFile(
+		projectData: unknown,
+		suggestedName?: string,
+		existingProjectPath?: string,
+	): Promise<ProjectFileResult> {
+		try {
+			const trustedExistingProjectPath = isTrustedProjectPath(existingProjectPath)
+				? existingProjectPath
+				: null;
+
+			if (trustedExistingProjectPath) {
+				await fs.writeFile(
+					trustedExistingProjectPath,
+					JSON.stringify(projectData, null, 2),
+					"utf-8",
+				);
+				currentProjectPath = trustedExistingProjectPath;
+				return {
+					success: true,
+					path: trustedExistingProjectPath,
+					message: "Project saved successfully",
+				};
+			}
+
+			const safeName = (suggestedName || `project-${Date.now()}`).replace(/[^a-zA-Z0-9-_]/g, "_");
+			const defaultName = safeName.endsWith(`.${PROJECT_FILE_EXTENSION}`)
+				? safeName
+				: `${safeName}.${PROJECT_FILE_EXTENSION}`;
+
+			const result = await dialog.showSaveDialog({
+				title: "Save OpenScreen Project",
+				defaultPath: path.join(RECORDINGS_DIR, defaultName),
+				filters: [
+					{ name: "OpenScreen Project", extensions: [PROJECT_FILE_EXTENSION] },
+					{ name: "JSON", extensions: ["json"] },
+				],
+				properties: ["createDirectory", "showOverwriteConfirmation"],
+			});
+
+			if (result.canceled || !result.filePath) {
+				return {
+					success: false,
+					canceled: true,
+					message: "Save project canceled",
+				};
+			}
+
+			await fs.writeFile(result.filePath, JSON.stringify(projectData, null, 2), "utf-8");
+			currentProjectPath = result.filePath;
+
+			return {
+				success: true,
+				path: result.filePath,
+				message: "Project saved successfully",
+			};
+		} catch (error) {
+			console.error("Failed to save project file:", error);
+			return {
+				success: false,
+				message: "Failed to save project file",
+				error: String(error),
+			};
+		}
+	}
+
 	ipcMain.handle("load-project-file", async () => {
+		return loadProjectFile();
+	});
+
+	async function loadProjectFile(): Promise<ProjectFileResult> {
 		try {
 			const result = await dialog.showOpenDialog({
 				title: mainT("dialogs", "fileDialogs.openProject"),
@@ -685,9 +694,13 @@ export function registerIpcHandlers(
 				error: String(error),
 			};
 		}
-	});
+	}
 
 	ipcMain.handle("load-current-project-file", async () => {
+		return loadCurrentProjectFile();
+	});
+
+	async function loadCurrentProjectFile(): Promise<ProjectFileResult> {
 		try {
 			if (!currentProjectPath) {
 				return { success: false, message: "No active project" };
@@ -720,44 +733,34 @@ export function registerIpcHandlers(
 				error: String(error),
 			};
 		}
-	});
-	ipcMain.handle("set-current-recording-session", (_, session: RecordingSession | null) => {
-		const normalized = normalizeRecordingSession(session);
-		setCurrentRecordingSessionState(normalized);
-		currentProjectPath = null;
-		return { success: true, session: normalized ?? undefined };
+	}
+
+	ipcMain.handle("set-current-video-path", (_, path: string) => {
+		return setCurrentVideoPath(path);
 	});
 
-	ipcMain.handle("get-current-recording-session", () => {
-		return currentRecordingSession
-			? { success: true, session: currentRecordingSession }
-			: { success: false };
-	});
-
-	ipcMain.handle("set-current-video-path", async (_, path: string) => {
-		const restoredSession = await loadRecordedSessionForVideoPath(path);
-		if (restoredSession) {
-			setCurrentRecordingSessionState(restoredSession);
-		} else {
-			setCurrentRecordingSessionState({
-				screenVideoPath: normalizeVideoSourcePath(path) ?? path,
-				createdAt: Date.now(),
-			});
-		}
+	function setCurrentVideoPath(path: string): ProjectPathResult {
+		currentVideoPath = normalizeVideoSourcePath(path) ?? path;
 		currentProjectPath = null;
 		return { success: true };
-	});
+	}
 
 	ipcMain.handle("get-current-video-path", () => {
-		return currentRecordingSession?.screenVideoPath
-			? { success: true, path: currentRecordingSession.screenVideoPath }
-			: { success: false };
+		return getCurrentVideoPathResult();
 	});
 
+	function getCurrentVideoPathResult(): ProjectPathResult {
+		return currentVideoPath ? { success: true, path: currentVideoPath } : { success: false };
+	}
+
 	ipcMain.handle("clear-current-video-path", () => {
-		setCurrentRecordingSessionState(null);
-		return { success: true };
+		return clearCurrentVideoPath();
 	});
+
+	function clearCurrentVideoPath(): ProjectPathResult {
+		currentVideoPath = null;
+		return { success: true };
+	}
 
 	ipcMain.handle("get-platform", () => {
 		return process.platform;
@@ -780,5 +783,22 @@ export function registerIpcHandlers(
 			console.error("Failed to save shortcuts:", error);
 			return { success: false, error: String(error) };
 		}
+	});
+
+	registerNativeBridgeHandlers({
+		getPlatform: () => process.platform,
+		getCurrentProjectPath: () => currentProjectPath,
+		getCurrentVideoPath: () => currentVideoPath,
+		saveProjectFile,
+		loadProjectFile,
+		loadCurrentProjectFile,
+		setCurrentVideoPath,
+		getCurrentVideoPathResult,
+		clearCurrentVideoPath,
+		resolveAssetBasePath,
+		resolveVideoPath: (videoPath?: string | null) =>
+			normalizeVideoSourcePath(videoPath ?? currentVideoPath),
+		loadCursorRecordingData: readCursorRecordingFile,
+		loadCursorTelemetry: readCursorTelemetryFile,
 	});
 }

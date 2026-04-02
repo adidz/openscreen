@@ -12,8 +12,7 @@ import {
 	systemPreferences,
 	Tray,
 } from "electron";
-import { mainT, setMainLocale } from "./i18n";
-import { registerIpcHandlers } from "./ipc/handlers";
+import { registerIpcHandlers, getSelectedDesktopSource } from "./ipc/handlers";
 import { createEditorWindow, createHudOverlayWindow, createSourceSelectorWindow } from "./windows";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -336,6 +335,21 @@ app.on("activate", () => {
 
 // Register all IPC handlers when app is ready
 app.whenReady().then(async () => {
+	// Intercept getDisplayMedia to return the pre-selected source without the cursor.
+	// The source is cached synchronously at select-source time to avoid async delays here.
+	session.defaultSession.setDisplayMediaRequestHandler((_request, callback) => {
+		const source = getSelectedDesktopSource();
+		if (!source) {
+			callback({});
+			return;
+		}
+		callback({
+			video: source,
+			// WASAPI loopback provides system audio capture on Windows.
+			...(process.platform === "win32" && { audio: "loopback" as const }),
+		});
+	});
+
 	// Allow microphone/media permission checks
 	session.defaultSession.setPermissionCheckHandler((_webContents, permission) => {
 		const allowed = ["media", "audioCapture", "microphone", "videoCapture", "camera"];

@@ -16,10 +16,7 @@ import {
 	MdVolumeUp,
 } from "react-icons/md";
 import { RxDragHandleDots2 } from "react-icons/rx";
-import { useI18n, useScopedT } from "@/contexts/I18nContext";
-import { type Locale, SUPPORTED_LOCALES } from "@/i18n/config";
-import { getLocaleName } from "@/i18n/loader";
-import { isMac as getIsMac } from "@/utils/platformUtils";
+import { nativeBridgeClient } from "@/native";
 import { useAudioLevelMeter } from "../../hooks/useAudioLevelMeter";
 import { useMicrophoneDevices } from "../../hooks/useMicrophoneDevices";
 import { useScreenRecorder } from "../../hooks/useScreenRecorder";
@@ -135,6 +132,8 @@ export function LaunchWindow() {
 
 	const [selectedSource, setSelectedSource] = useState("Screen");
 	const [hasSelectedSource, setHasSelectedSource] = useState(false);
+	const [hudPointerDownCount, setHudPointerDownCount] = useState(0);
+	const [recordPointerDownCount, setRecordPointerDownCount] = useState(0);
 
 	useEffect(() => {
 		const checkSelectedSource = async () => {
@@ -170,13 +169,13 @@ export function LaunchWindow() {
 		}
 
 		if (result.success && result.path) {
-			await window.electronAPI.setCurrentVideoPath(result.path);
+			await nativeBridgeClient.project.setCurrentVideoPath(result.path);
 			await window.electronAPI.switchToEditor();
 		}
 	};
 
 	const openProjectFile = async () => {
-		const result = await window.electronAPI.loadProjectFile();
+		const result = await nativeBridgeClient.project.loadProjectFile();
 		if (result.canceled || !result.success) return;
 		await window.electronAPI.switchToEditor();
 	};
@@ -199,27 +198,24 @@ export function LaunchWindow() {
 	};
 
 	return (
-		<div className="w-full h-full flex items-end justify-center bg-transparent relative">
-			{/* Language switcher — top-left, beside traffic lights */}
-			<div
-				className={`absolute top-2 flex items-center gap-1 px-2 py-1 rounded-md text-white/50 hover:text-white/90 hover:bg-white/10 transition-all duration-150 ${isMac ? "left-[72px]" : "left-2"} ${styles.electronNoDrag}`}
-			>
-				<Languages size={14} />
-				<select
-					value={locale}
-					onChange={(e) => setLocale(e.target.value as Locale)}
-					className="bg-transparent text-[11px] font-medium outline-none cursor-pointer appearance-none pr-1"
-					style={{ color: "inherit" }}
+		<div
+			className="w-full h-full flex items-end justify-center bg-transparent"
+			onPointerDown={() => {
+				setHudPointerDownCount((count) => count + 1);
+			}}
+		>
+			<div className="flex flex-col items-center gap-2 mx-auto">
+				<div
+					className={`rounded-full px-3 py-1 text-[10px] font-semibold tracking-[0.24em] text-black bg-[#FFD400] shadow-lg ${styles.electronNoDrag}`}
 				>
-					{SUPPORTED_LOCALES.map((loc) => (
-						<option key={loc} value={loc} className="bg-[#1c1c24] text-white">
-							{getLocaleName(loc)}
-						</option>
-					))}
-				</select>
-			</div>
-
-			<div className={`flex flex-col items-center gap-2 mx-auto ${styles.electronDrag}`}>
+					HUD TEST BUILD 2026-03-23 16:20
+				</div>
+				<div
+					className={`rounded-full px-3 py-1 text-[10px] font-mono text-white bg-black/75 border border-white/20 ${styles.electronNoDrag}`}
+				>
+					HUD PTR {hudPointerDownCount} | REC PTR {recordPointerDownCount} | SRC{" "}
+					{hasSelectedSource ? "YES" : "NO"}
+				</div>
 				{/* Mic controls panel */}
 				{showMicControls && (
 					<div
@@ -311,8 +307,10 @@ export function LaunchWindow() {
 						className={`flex items-center gap-0.5 rounded-full p-2 transition-colors duration-150 ${styles.electronNoDrag} ${
 							recording ? "animate-record-pulse bg-red-500/10" : "bg-white/5 hover:bg-white/[0.08]"
 						}`}
+						onPointerDown={() => {
+							setRecordPointerDownCount((count) => count + 1);
+						}}
 						onClick={hasSelectedSource ? toggleRecording : openSourceSelector}
-						disabled={!hasSelectedSource && !recording}
 						style={{ flex: "0 0 auto" }}
 					>
 						{recording ? (
